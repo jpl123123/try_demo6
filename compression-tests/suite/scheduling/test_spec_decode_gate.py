@@ -6,6 +6,8 @@ and reads the draft-group block tables; rewriting/freeing blocks at the
 prefill boundary has been observed to break draft acceptance and precede an
 HCCL watchdog failure).  ``KVPRESS_ASCEND_ALLOW_SPEC=1`` /
 ``SQZ_ASCEND_ALLOW_SPEC=1`` force-enable after an A/B run.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

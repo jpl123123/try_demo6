@@ -4,6 +4,8 @@ The scorer must install only when attention modules exist, tolerate missing
 models/layers, arm/disarm cleanly, and slice per-request scores without
 crashing when the input batch lacks ``query_start_loc`` or a request is
 unknown.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

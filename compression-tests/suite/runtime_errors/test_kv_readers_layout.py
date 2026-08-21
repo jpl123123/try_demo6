@@ -3,6 +3,8 @@
 The reader must normalize every plausible physical layout, return ``None``
 (never crash) for unreadable ones, and reject out-of-range block ids so a
 scoring press degrades to its unscored fallback.
+
+Fidelity: L0 (skill §4.2).
 """
 
 from __future__ import annotations

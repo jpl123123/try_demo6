@@ -3,6 +3,8 @@
 The worker rewrite path must be fail-soft: an unreadable or unwritable table
 must not crash `execute_model`; the scheduler-side validation must reject
 duplicates, unknown ids, and oversized kept lists with the documented error.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

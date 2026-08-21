@@ -3,6 +3,8 @@
 KMeans over degenerate inputs (single value, fewer layers than clusters, no
 scores at all) must degrade to uniform windows — never raise — and the
 total-budget invariant must hold in every outcome.
+
+Fidelity: L0 (skill §4.2).
 """
 
 from __future__ import annotations

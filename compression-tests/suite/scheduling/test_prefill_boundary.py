@@ -3,6 +3,8 @@
 Compression must fire exactly once, after the request's prefill completes
 (nct >= prefill_len), never during chunked prefill, and never again for a
 non-decoding press; short prompts below the gate must be skipped.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

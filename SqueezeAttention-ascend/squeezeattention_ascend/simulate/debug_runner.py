@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import torch
 
@@ -175,7 +176,39 @@ def _simulate() -> dict:
     return {"events": events, "freed": freed}
 
 
+def _run_self_suite() -> int:
+    """Self-check CLI (skill §2.4): run this package's own offline tests.
+
+    Usage: ``python -m squeezeattention_ascend.simulate --suite`` — executes
+    every ``tests/test_*.py`` with its plain-python ``__main__`` runner; no
+    pytest dependency.
+    """
+    import runpy  # noqa: PLC0415
+
+    pkg_root = Path(__file__).resolve().parents[2]  # SqueezeAttention-ascend/
+    test_dir = pkg_root / "tests"
+    if not test_dir.is_dir():
+        print("[simulate --suite] no tests/ directory found")
+        return 1
+    failures = 0
+    for path in sorted(test_dir.glob("test_*.py")):
+        try:
+            runpy.run_path(str(path), run_name="__main__")
+            print(f"[simulate --suite] ok  {path.name}")
+        except SystemExit as exc:
+            if exc.code:
+                failures += 1
+                print(f"[simulate --suite] FAIL {path.name}")
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            print(f"[simulate --suite] FAIL {path.name}: {type(exc).__name__}: {exc}")
+    print(f"[simulate --suite] {'all passed' if not failures else f'{failures} failed'}")
+    return 1 if failures else 0
+
+
 def main() -> int:
+    if "--suite" in sys.argv:
+        return _run_self_suite()
     os.environ.setdefault("SQZ_ASCEND_LOG", "1")
     os.environ.setdefault("SQZ_ASCEND_LOG_CORE", "1")
     os.environ.setdefault("squeeze", "1")

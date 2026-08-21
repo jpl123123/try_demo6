@@ -3,6 +3,8 @@
 Each request's compression is independent; finished requests are cleaned up;
 events carry the correct per-request payloads; the row index mapping holds
 across mixed new/cached steps.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

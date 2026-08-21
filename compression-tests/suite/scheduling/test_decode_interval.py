@@ -2,6 +2,8 @@
 
 Interval gating, target-size enforcement, and effective-cache-length
 accounting after the first compression.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

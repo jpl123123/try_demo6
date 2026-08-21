@@ -3,6 +3,8 @@
 Events must survive pickling (worker → engine-core), attach to outputs that
 lack ``kv_connector_output``, degrade when the output is ``None`` (async
 scheduling path), and round-trip through the read side.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

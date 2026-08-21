@@ -4,6 +4,8 @@ Runs the real worker proxies + scheduler reclaim over complete
 prefill→decode loops, asserting the per-inference core logs
 (``[kvpress-ascend][CORE]`` / ``[squeeze-ascend][CORE]``) and the block
 lifecycle end state.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

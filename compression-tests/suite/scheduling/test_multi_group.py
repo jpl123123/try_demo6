@@ -4,6 +4,8 @@ vllm-ascend runs Qwen3.5-MTP with several KV cache groups, each with its own
 block size and block table. Compression must rewrite each group's row with
 its own kept blocks, and the scheduler must free the removed blocks per group
 using each group's block size.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

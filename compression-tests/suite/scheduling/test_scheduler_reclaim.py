@@ -5,6 +5,8 @@
   preserved (the ``original_count`` race);
 - ``num_cached_block`` never exceeds the reassembled row;
 - prefix-cache metadata eviction runs before reuse.
+
+Fidelity: L1 (skill §4.2).
 """
 
 from __future__ import annotations

@@ -2,6 +2,8 @@
 
 Every invalid input must either raise the documented error at construction/
 call time or degrade to a safe no-op result — never corrupt the block table.
+
+Fidelity: L0 (skill §4.2).
 """
 
 from __future__ import annotations

@@ -131,7 +131,9 @@ class MonkeyPatch:
         self._saved.append(("attr", target, name, getattr(target, name, None)))
         setattr(target, name, value)
 
-    def delenv(self, name):
+    def delenv(self, name, raising=True):
+        if name not in os.environ and raising:
+            raise KeyError(name)
         self._saved.append(("env", name, os.environ.get(name)))
         os.environ.pop(name, None)
 
@@ -302,9 +304,12 @@ def _module_level(module) -> str:
 
 
 def discover_suite(suite_filter: str | None = None, level_filter: str | None = None):
+    real_only = os.environ.get("KV_ASCEND_TEST_REAL", "0").strip().lower() in {"1", "true", "yes", "on"}
     modules = []
     for path in sorted((ROOT / "suite").glob("**/test_*.py")):
         rel = path.relative_to(ROOT)
+        if "real_machine" in str(rel) and not real_only:
+            continue  # real-machine seam probe: gated by KV_ASCEND_TEST_REAL=1
         if suite_filter and suite_filter not in str(rel):
             continue
         name = ".".join(rel.with_suffix("").parts)
