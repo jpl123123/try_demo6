@@ -97,6 +97,19 @@ def drop_in_graph_mode() -> bool:
     return env_bool("SQZ_ASCEND_DROP_IN_GRAPH_MODE", True)
 
 
+def allow_spec_decode() -> bool:
+    """Allow block-table drops under speculative decoding (MTP/EAGLE).
+
+    Default ``False`` (safe): with MTP the drafter cross-attends over the
+    main KV cache and reads the draft-group block tables; rewriting and
+    freeing blocks at the prefill boundary has been observed to break draft
+    acceptance (0% acceptance followed by an HCCL watchdog failure on
+    vllm-ascend 0.23.0).  Set to ``1`` only after an A/B run without drops
+    confirms the deployment is stable.
+    """
+    return env_bool("SQZ_ASCEND_ALLOW_SPEC", False)
+
+
 class SqueezeConfig:
     def __init__(self) -> None:
         self.enabled = enabled()
@@ -107,6 +120,7 @@ class SqueezeConfig:
         self.min_prompt_tokens = min_prompt_tokens()
         self.kmeans_clusters = kmeans_clusters()
         self.drop_in_graph_mode = drop_in_graph_mode()
+        self.allow_spec = allow_spec_decode()
         self.log_core = core_logging_enabled()
         self.log_all = logging_enabled()
 
@@ -114,7 +128,8 @@ class SqueezeConfig:
         return (
             f"ini_size={self.ini_size:.3f} kv_class3={self.kv_class3:.3f} "
             f"start_size={self.start_size} interval={self.decode_drop_interval} "
-            f"min_prompt={self.min_prompt_tokens} clusters={self.kmeans_clusters}"
+            f"min_prompt={self.min_prompt_tokens} clusters={self.kmeans_clusters} "
+            f"allow_spec={self.allow_spec}"
         )
 
     @classmethod

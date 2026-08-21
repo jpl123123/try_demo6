@@ -99,8 +99,28 @@ python tests/test_kvpress_ascend.py
 | `KVPRESS_ASCEND_INTERVAL` | `128` | decode compression interval |
 | `KVPRESS_ASCEND_TARGET_SIZE` | `0` | decode target size (DecodingPress) |
 | `KVPRESS_ASCEND_MIN_TOKENS` | `1024` | skip short prompts |
+| `KVPRESS_ASCEND_ALLOW_SPEC` | off | **allow compression under MTP/EAGLE spec decode (see below)** |
 | `KVPRESS_ASCEND_LOG` / `KVPRESS_ASCEND_LOG_CORE` | off | per-inference core logs |
 | `KVPRESS_ASCEND_SIMULATE` | off | run the CPU simulation |
+
+## Speculative decoding (MTP/EAGLE) safety gate
+
+**Default: compression is disabled when speculative decoding is active.**
+The drafter cross-attends over the main KV cache and reads the draft-group
+block tables; rewriting/freeing blocks at the prefill boundary has been
+observed to produce 0% draft acceptance followed by an HCCL watchdog failure
+(ERR02005) on vllm-ascend v0.23.0 (see `CRASH_ANALYSIS_20260821.md`). The
+worker logs one warning when the gate trips:
+
+```
+[kvpress-ascend][WARN] speculative decoding detected (MTP/EAGLE): compression
+DISABLED for safety ... Set KVPRESS_ASCEND_ALLOW_SPEC=1 to force-enable ...
+```
+
+To force-enable after an A/B run (see the crash-analysis doc for the exact
+procedure): `export KVPRESS_ASCEND_ALLOW_SPEC=1`, prefer a small ratio with
+`StreamingLLM`, and watch `Mean acceptance length` / `Per-position
+acceptance rate` in the SpecDecoding metrics.
 
 ## Layout
 

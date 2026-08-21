@@ -110,6 +110,20 @@ def block_pad() -> bool:
     return env_bool("KVPRESS_ASCEND_BLOCK_PAD", True)
 
 
+def allow_spec_decode() -> bool:
+    """Allow compressing requests under speculative decoding (MTP/EAGLE).
+
+    Default ``False`` (safe): with MTP the drafter cross-attends over the
+    main KV cache and reads the draft-group block tables; rewriting and
+    freeing blocks at the prefill boundary has been observed to break draft
+    acceptance (0% acceptance followed by an HCCL watchdog failure on
+    vllm-ascend 0.23.0).  Set to ``1`` only after an A/B run without
+    compression confirms the deployment is stable, and prefer a small
+    compression ratio with the StreamingLLM-style presses.
+    """
+    return env_bool("KVPRESS_ASCEND_ALLOW_SPEC", False)
+
+
 def debug_dump_dir() -> str:
     return env_str("KVPRESS_ASCEND_DUMP_DIR", "")
 
@@ -128,6 +142,7 @@ class KVPressAscendConfig:
         self.hidden_buffer = hidden_buffer()
         self.min_compress_tokens = min_compress_tokens()
         self.block_pad = block_pad()
+        self.allow_spec = allow_spec_decode()
         self.log_core = core_logging_enabled()
         self.log_all = logging_enabled()
 
@@ -136,7 +151,8 @@ class KVPressAscendConfig:
             f"press={self.press} ratio={self.compression_ratio:.3f} "
             f"interval={self.compression_interval} target_size={self.target_size} "
             f"start_size={self.start_size} window={self.window_size} "
-            f"min_tokens={self.min_compress_tokens} block_pad={self.block_pad}"
+            f"min_tokens={self.min_compress_tokens} block_pad={self.block_pad} "
+            f"allow_spec={self.allow_spec}"
         )
 
     @classmethod

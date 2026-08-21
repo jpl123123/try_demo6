@@ -39,6 +39,25 @@ _ORIG_INIT_DEVICE = {}
 _ORIG_EXECUTE_MODEL = {}
 
 
+def _detect_spec_decode(base_runner: Any) -> bool:
+    """Best-effort detection of an active speculative-decoding deployment."""
+    for holder in (base_runner, getattr(base_runner, "vllm_config", None)):
+        speculative_config = getattr(holder, "speculative_config", None)
+        if speculative_config is None:
+            continue
+        try:
+            if int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) > 0:
+                return True
+        except Exception:
+            continue
+    try:
+        if int(getattr(base_runner, "num_spec_tokens", 0) or 0) > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _resolve_group_tables(block_table_obj: Any) -> list[Any]:
     inner = getattr(block_table_obj, "block_tables", None)
     if isinstance(inner, (list, tuple)) and inner:
@@ -119,11 +138,46 @@ class SqueezeModelRunnerProxy:
         self._step = 0
         self._pending_events: list[dict[str, Any]] = []
         self.scorer: HiddenSimilarityScorer | None = None
+        self._spec_decode_active = _detect_spec_decode(base_runner)
+        self._spec_gate_logged = False
         self._install_scorer()
         setattr(base_runner, "_squeeze_ascend_proxy", self)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base_runner, name)
+
+    # -- speculative-decoding safety gate -------------------------------------
+
+    def _spec_gate_active(self) -> bool:
+        """Whether drops must be skipped for this deployment.
+
+        With MTP/EAGLE the drafter cross-attends over the main KV cache and
+        reads the draft-group block tables; rewriting/freeing blocks at the
+        prefill boundary has been observed to break draft acceptance (0%
+        acceptance followed by an HCCL watchdog failure on vllm-ascend
+        0.23.0).  Skipping is the safe default; ``SQZ_ASCEND_ALLOW_SPEC=1``
+        opts in after an A/B run without drops.
+        """
+        if not self._spec_decode_active:
+            return False
+        if self.config.allow_spec:
+            if not self._spec_gate_logged:
+                self._spec_gate_logged = True
+                hook_log(
+                    "speculative decoding active and SQZ_ASCEND_ALLOW_SPEC=1: "
+                    "drops proceed (verify acceptance rate stays > 0)"
+                )
+            return False
+        if not self._spec_gate_logged:
+            self._spec_gate_logged = True
+            logger.warning(
+                "[squeeze-ascend][WARN] speculative decoding detected (MTP/EAGLE): "
+                "KV drops DISABLED for safety (0%% draft acceptance + HCCL "
+                "watchdog failure observed with compressed KV). Set "
+                "SQZ_ASCEND_ALLOW_SPEC=1 to force-enable; see README for the "
+                "A/B procedure."
+            )
+        return True
 
     def _install_scorer(self) -> None:
         model = getattr(self._base_runner, "model", None)
@@ -209,6 +263,8 @@ class SqueezeModelRunnerProxy:
     def _calibrate_and_drop(self, scheduler_output: Any) -> list[dict[str, Any]]:
         """Calibrate completed prefills and apply the first (prefill) drop."""
         events: list[dict[str, Any]] = []
+        if self._spec_gate_active():
+            return events
         nct_map = self._nct_before(scheduler_output)
         input_batch = getattr(self._base_runner, "input_batch", None)
         if input_batch is None:
@@ -294,6 +350,8 @@ class SqueezeModelRunnerProxy:
     def _decode_drop(self, scheduler_output: Any) -> list[dict[str, Any]]:
         """Periodic decode-stage real drop for calibrated requests."""
         events: list[dict[str, Any]] = []
+        if self._spec_gate_active():
+            return events
         input_batch = getattr(self._base_runner, "input_batch", None)
         if input_batch is None:
             return events

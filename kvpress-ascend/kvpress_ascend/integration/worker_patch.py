@@ -70,6 +70,29 @@ def _prefill_len_of(item: Any) -> int:
     return int(value)
 
 
+def _detect_spec_decode(base_runner: Any) -> bool:
+    """Best-effort detection of an active speculative-decoding deployment.
+
+    Reads ``num_spec_tokens`` / ``speculative_config`` from the runner or its
+    ``vllm_config``; any speculative token count > 0 arms the safety gate.
+    """
+    for holder in (base_runner, getattr(base_runner, "vllm_config", None)):
+        speculative_config = getattr(holder, "speculative_config", None)
+        if speculative_config is None:
+            continue
+        try:
+            if int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) > 0:
+                return True
+        except Exception:
+            continue
+    try:
+        if int(getattr(base_runner, "num_spec_tokens", 0) or 0) > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _resolve_group_tables(block_table_obj: Any) -> list[Any]:
     inner = getattr(block_table_obj, "block_tables", None)
     if isinstance(inner, (list, tuple)) and inner:
@@ -143,10 +166,45 @@ class KVPressModelRunner:
         self._step = 0
         self._pending_events: list[dict[str, Any]] = []
         self._installed = False
+        self._spec_decode_active = _detect_spec_decode(base_runner)
+        self._spec_gate_logged = False
         setattr(base_runner, "_kvpress_ascend_proxy", self)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base_runner, name)
+
+    # -- speculative-decoding safety gate -------------------------------------
+
+    def _spec_gate_active(self) -> bool:
+        """Whether compression must be skipped for this deployment.
+
+        With MTP/EAGLE the drafter cross-attends over the main KV cache and
+        reads the draft-group block tables; rewriting/freeing blocks at the
+        prefill boundary has been observed to break draft acceptance (0%
+        acceptance followed by an HCCL watchdog failure on vllm-ascend
+        0.23.0).  Skipping is the safe default; ``KVPRESS_ASCEND_ALLOW_SPEC=1``
+        opts in after an A/B run without compression.
+        """
+        if not self._spec_decode_active:
+            return False
+        if self.config.allow_spec:
+            if not self._spec_gate_logged:
+                self._spec_gate_logged = True
+                hook_log(
+                    "speculative decoding active and KVPRESS_ASCEND_ALLOW_SPEC=1: "
+                    "compression proceeds (verify acceptance rate stays > 0)"
+                )
+            return False
+        if not self._spec_gate_logged:
+            self._spec_gate_logged = True
+            logger.warning(
+                "[kvpress-ascend][WARN] speculative decoding detected (MTP/EAGLE): "
+                "compression DISABLED for safety (0%% draft acceptance + HCCL "
+                "watchdog failure observed with compressed KV). Set "
+                "KVPRESS_ASCEND_ALLOW_SPEC=1 to force-enable; see README for the "
+                "A/B procedure."
+            )
+        return True
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -223,6 +281,8 @@ class KVPressModelRunner:
     def _run_compression(self, scheduler_output: Any) -> list[dict[str, Any]]:
         """Run presses and rewrite block tables.  Returns compression events."""
         events: list[dict[str, Any]] = []
+        if self._spec_gate_active():
+            return events
         input_batch = getattr(self._base_runner, "input_batch", None)
         if input_batch is None:
             return events
