@@ -1,0 +1,9 @@
+[build-system]
+requires = ["setuptools>=40.8.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+markers = [
+    "runtime_errors: compression core failure modes must degrade gracefully",
+    "scheduling: prefill/decode scheduling, block lifecycle, races",
+]

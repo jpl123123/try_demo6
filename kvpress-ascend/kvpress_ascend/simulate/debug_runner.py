@@ -60,7 +60,9 @@ class FakeBaseRunner:
         cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
         if cached is not None and cached.req_ids:
             for req_id in cached.req_ids:
-                idx = self.input_batch.req_id_to_index[req_id]
+                idx = self.input_batch.req_id_to_index.get(req_id)
+                if idx is None:
+                    continue  # tolerate unknown req ids (defensive)
                 for table in self.input_batch.block_table.block_tables:
                     n = int(table.num_blocks_per_row[idx])
                     if n < table.max_num_blocks_per_req:

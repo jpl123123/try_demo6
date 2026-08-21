@@ -49,6 +49,27 @@ _ORIG_EXECUTE_MODEL = {}
 # block table helpers (defensive)
 # ---------------------------------------------------------------------------
 
+def _req_id_of(item: Any) -> str | None:
+    if isinstance(item, str):
+        return item
+    req_id = getattr(item, "req_id", None)
+    return str(req_id) if req_id is not None else None
+
+
+def _prefill_len_of(item: Any) -> int:
+    if isinstance(item, str):
+        return 0
+    value = getattr(item, "num_prompt_tokens", 0) or 0
+    if not value:
+        prompt_ids = getattr(item, "prompt_token_ids", None)
+        if prompt_ids is not None:
+            try:
+                value = len(prompt_ids)
+            except Exception:
+                value = 0
+    return int(value)
+
+
 def _resolve_group_tables(block_table_obj: Any) -> list[Any]:
     inner = getattr(block_table_obj, "block_tables", None)
     if isinstance(inner, (list, tuple)) and inner:
@@ -132,18 +153,11 @@ class KVPressModelRunner:
     def _register_new_requests(self, scheduler_output: Any) -> None:
         new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
         for item in new_reqs or []:
-            req_id = getattr(item, "req_id", None)
+            req_id = _req_id_of(item)
             if req_id is None:
                 continue
-            prefill_len = getattr(item, "num_prompt_tokens", 0) or 0
-            if not prefill_len:
-                prompt_ids = getattr(item, "prompt_token_ids", None)
-                if prompt_ids is not None:
-                    try:
-                        prefill_len = len(prompt_ids)
-                    except Exception:
-                        prefill_len = 0
-            state = self.state_store.ensure(str(req_id), prefill_len=int(prefill_len))
+            prefill_len = _prefill_len_of(item)
+            state = self.state_store.ensure(req_id, prefill_len=prefill_len)
             if self.config.log_all:
                 hook_log("worker new request registered req=%s prefill_len=%d", req_id, prefill_len)
 
@@ -201,10 +215,9 @@ class KVPressModelRunner:
                     candidates.append({"req_id": str(req_id), "nct_before": nct})
         new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
         for item in new_reqs or []:
-            req_id = getattr(item, "req_id", None)
-            if req_id is None:
-                continue
-            candidates.append({"req_id": str(req_id), "nct_before": 0})
+            req_id = _req_id_of(item)
+            if req_id is not None:
+                candidates.append({"req_id": req_id, "nct_before": 0})
         return candidates
 
     def _run_compression(self, scheduler_output: Any) -> list[dict[str, Any]]:

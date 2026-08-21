@@ -38,13 +38,20 @@ def _np() -> Any:
 
 
 def layer_mean_scores(layer_scores: list[list[float]]) -> list[float]:
-    """Mean per-token cosine similarity per layer (the ``hidd_data`` values)."""
+    """Mean per-token cosine similarity per layer (the ``hidd_data`` values).
+
+    Non-finite means (NaN/Inf from a degenerate forward) are replaced with
+    ``0.0`` so KMeans never receives NaN input.
+    """
+    import math
+
     means: list[float] = []
     for scores in layer_scores:
         if not scores:
             means.append(0.0)
             continue
-        means.append(sum(float(s) for s in scores) / len(scores))
+        mean = sum(float(s) for s in scores) / len(scores)
+        means.append(mean if math.isfinite(mean) else 0.0)
     return means
 
 

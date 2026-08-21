@@ -102,6 +102,19 @@ def apply_compression_events(scheduler: Any, events: list[dict[str, Any]]) -> in
             block_ids_after = group.get("block_ids_after")
             if not isinstance(block_ids_before, list) or not isinstance(block_ids_after, list):
                 continue
+            # Contract validation: a worker bug (kept list longer than the
+            # row, or duplicate kept ids) fails loud; an unknown id is a
+            # cross-process race and degrades to a warning-skip.
+            if len(block_ids_after) > len(block_ids_before):
+                raise ValueError(
+                    f"[kvpress-ascend] invalid reclaim req={req_id} gid={gid}: "
+                    f"kept {len(block_ids_after)} blocks > before {len(block_ids_before)}"
+                )
+            if len(set(block_ids_after)) != len(block_ids_after):
+                raise ValueError(
+                    f"[kvpress-ascend] invalid reclaim req={req_id} gid={gid}: "
+                    f"duplicate kept block ids"
+                )
             manager = managers[gid]
             req_blocks = manager.req_to_blocks.get(req_id)
             if not req_blocks:

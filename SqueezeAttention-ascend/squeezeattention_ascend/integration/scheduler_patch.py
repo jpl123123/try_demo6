@@ -88,6 +88,19 @@ def apply_drop_events(scheduler: Any, events: list[dict[str, Any]]) -> int:
             after = group.get("block_ids_after")
             if not isinstance(before, list) or not isinstance(after, list):
                 continue
+            # Contract validation: a worker bug (kept list longer than the
+            # row, or duplicate kept ids) fails loud; an unknown id is a
+            # cross-process race and degrades to a warning-skip.
+            if len(after) > len(before):
+                raise ValueError(
+                    f"[squeeze-ascend] invalid drop req={req_id} gid={gid}: "
+                    f"kept {len(after)} blocks > before {len(before)}"
+                )
+            if len(set(after)) != len(after):
+                raise ValueError(
+                    f"[squeeze-ascend] invalid drop req={req_id} gid={gid}: "
+                    f"duplicate kept block ids"
+                )
             manager = managers[gid]
             req_blocks = manager.req_to_blocks.get(req_id)
             if not req_blocks:
