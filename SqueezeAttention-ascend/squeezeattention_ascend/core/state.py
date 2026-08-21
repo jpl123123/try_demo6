@@ -32,6 +32,8 @@ class SqueezeRequestState:
     dropped: bool = False
     last_drop_step: int = -1
     drop_count: int = 0
+    compression_count: int = 0
+    nct_at_compress: int = 0
     cache_len_after: int = 0
 
     def summary(self) -> str:

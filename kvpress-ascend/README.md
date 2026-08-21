@@ -99,28 +99,36 @@ python tests/test_kvpress_ascend.py
 | `KVPRESS_ASCEND_INTERVAL` | `128` | decode compression interval |
 | `KVPRESS_ASCEND_TARGET_SIZE` | `0` | decode target size (DecodingPress) |
 | `KVPRESS_ASCEND_MIN_TOKENS` | `1024` | skip short prompts |
-| `KVPRESS_ASCEND_ALLOW_SPEC` | off | **allow compression under MTP/EAGLE spec decode (see below)** |
+| `KVPRESS_ASCEND_DISABLE_SPEC` | off | **emergency kill switch: skip compression under MTP/EAGLE** |
 | `KVPRESS_ASCEND_LOG` / `KVPRESS_ASCEND_LOG_CORE` | off | per-inference core logs |
 | `KVPRESS_ASCEND_SIMULATE` | off | run the CPU simulation |
 
-## Speculative decoding (MTP/EAGLE) safety gate
+## Speculative decoding (MTP/EAGLE): enabled by default since v0.2
 
-**Default: compression is disabled when speculative decoding is active.**
-The drafter cross-attends over the main KV cache and reads the draft-group
-block tables; rewriting/freeing blocks at the prefill boundary has been
-observed to produce 0% draft acceptance followed by an HCCL watchdog failure
-(ERR02005) on vllm-ascend v0.23.0 (see `CRASH_ANALYSIS_20260821.md`). The
-worker logs one warning when the gate trips:
+Compression under MTP/EAGLE is **enabled** because the package now ships the
+mechanism that makes triattention MTP-safe on vllm-ascend v0.23.0 (ported
+from `tri_3_5-fix-partial-rope-qwen35-v0.23.0`):
 
-```
-[kvpress-ascend][WARN] speculative decoding detected (MTP/EAGLE): compression
-DISABLED for safety ... Set KVPRESS_ASCEND_ALLOW_SPEC=1 to force-enable ...
-```
+1. **Effective-input overrides** (`core/overrides.py` +
+   `integration/input_override.py`): after the worker rewrites a request's
+   block-table rows, the patched `_prepare_inputs` rebases the request's
+   positions to `effective_base + arange(q_len)`, recomputes the **slot
+   mapping** from those positions (both the v0.23 Triton path and the legacy
+   path), and overwrites the per-request **seq_lens** (clamped to the worker
+   block-table capacity, synced into `runner.seq_lens` /
+   `optimistic_seq_lens_cpu`). Without this, the new token's KV write would
+   land beyond the rewritten row (zeroed tail → block 0) and MTP drafts
+   would read garbage — the failure signature observed in
+   `CRASH_ANALYSIS_20260821.md`.
+2. **Tail protection**: the blocks covering the current step's writes plus
+   in-flight draft slots (`num_spec_tokens + 2` tokens) are always kept, so
+   the rebased positions always map into a live block.
+3. **Stale `new_block_ids` trimming**: under `--async-scheduling` the
+   scheduler allocates from its pre-compression view; the worker caps the
+   step's `new_block_ids` to the compacted capacity.
 
-To force-enable after an A/B run (see the crash-analysis doc for the exact
-procedure): `export KVPRESS_ASCEND_ALLOW_SPEC=1`, prefer a small ratio with
-`StreamingLLM`, and watch `Mean acceptance length` / `Per-position
-acceptance rate` in the SpecDecoding metrics.
+Emergency kill switch (still available): `export KVPRESS_ASCEND_DISABLE_SPEC=1`
+skips all compression for speculative-decoding requests and logs one WARN.
 
 ## Layout
 

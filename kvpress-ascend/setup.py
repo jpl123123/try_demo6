@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="kvpress-ascend",
-    version="0.1.0",
+    version="0.2.0",
     description=(
         "Monkeypatch adapter of NVIDIA kvpress KV-cache compression presses to "
         "vllm-ascend v0.23.0 (V1 block-table KV cache). Zero modification of "

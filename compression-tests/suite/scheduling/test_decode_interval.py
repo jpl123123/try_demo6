@@ -57,12 +57,14 @@ class TestDecodeInterval:
         proxy.execute_model(FakeSchedulerOutput(cached=[("r1", 4096)], new=[]))
         assert len(proxy._pending_events) == 1
         first = proxy._pending_events[0]
-        assert first["cache_len_after"] <= 1024
+        # Tail protection may retain one extra block covering the current
+        # write position: kept ∈ [target, target + block_size).
+        assert 1024 <= first["cache_len_after"] <= 1024 + 16, first["cache_len_after"]
         # Decode steps append blocks; interval=1 → drop back to target each step.
         proxy.execute_model(FakeSchedulerOutput(cached=[("r1", 4097)], new=[]))
         assert len(proxy._pending_events) == 2
         second = proxy._pending_events[1]
-        assert second["cache_len_after"] <= 1024
+        assert 1024 <= second["cache_len_after"] <= 1024 + 16
         assert second["reason"] == "decode_interval"
 
     def test_effective_cache_len_accounting(self):

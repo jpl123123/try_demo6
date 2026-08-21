@@ -113,15 +113,19 @@ def block_pad() -> bool:
 def allow_spec_decode() -> bool:
     """Allow compressing requests under speculative decoding (MTP/EAGLE).
 
-    Default ``False`` (safe): with MTP the drafter cross-attends over the
-    main KV cache and reads the draft-group block tables; rewriting and
-    freeing blocks at the prefill boundary has been observed to break draft
-    acceptance (0% acceptance followed by an HCCL watchdog failure on
-    vllm-ascend 0.23.0).  Set to ``1`` only after an A/B run without
-    compression confirms the deployment is stable, and prefer a small
-    compression ratio with the StreamingLLM-style presses.
+    Default ``True`` since v0.2: the effective-input override machinery
+    (ported from triattention, which is verified stable with Qwen3.5-MTP on
+    vllm-ascend v0.23.0) keeps positions/slot-mapping/seq_lens in the
+    compacted coordinate space, and tail blocks covering in-flight draft
+    slots are always retained.  Set ``KVPRESS_ASCEND_DISABLE_SPEC=1`` for the
+    emergency kill switch (skip all compression under spec decode).
     """
-    return env_bool("KVPRESS_ASCEND_ALLOW_SPEC", False)
+    return not env_bool("KVPRESS_ASCEND_DISABLE_SPEC", False)
+
+
+def disable_spec_decode() -> bool:
+    """Emergency kill switch: skip ALL compression under MTP/EAGLE."""
+    return env_bool("KVPRESS_ASCEND_DISABLE_SPEC", False)
 
 
 def debug_dump_dir() -> str:
@@ -143,6 +147,7 @@ class KVPressAscendConfig:
         self.min_compress_tokens = min_compress_tokens()
         self.block_pad = block_pad()
         self.allow_spec = allow_spec_decode()
+        self.disable_spec = disable_spec_decode()
         self.log_core = core_logging_enabled()
         self.log_all = logging_enabled()
 

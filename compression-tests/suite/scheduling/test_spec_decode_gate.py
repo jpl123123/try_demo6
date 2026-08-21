@@ -65,42 +65,32 @@ class TestSpecDecodeGate:
         runner, _ = _kvpress_runner(3)
         assert _detect_spec_decode(runner) is True
 
-    def test_kvpress_skips_by_default(self, caplog):
+    def test_kvpress_enabled_by_default_under_spec(self):
         runner, tables = _kvpress_runner(3)
         cfg = KVPressAscendConfig.from_env()
         proxy = KVPressModelRunner(runner, cfg)
         assert proxy._spec_decode_active is True
-        assert proxy._spec_gate_active() is True
-        proxy.execute_model(FakeSchedulerOutput(new=["r1"], cached=[]))
-        proxy.execute_model(FakeSchedulerOutput(cached=[("r1", 2048)], new=[]))
-        assert proxy._pending_events == []
-        assert len(tables[0].row(0)) == 129  # untouched
-        assert any("KVPRESS_ASCEND_ALLOW_SPEC" in r.message for r in caplog.records)
-
-    def test_kvpress_opt_in_compresses(self, monkeypatch):
-        monkeypatch.setenv("KVPRESS_ASCEND_ALLOW_SPEC", "1")
-        runner, tables = _kvpress_runner(3)
-        cfg = KVPressAscendConfig.from_env()
-        proxy = KVPressModelRunner(runner, cfg)
+        # Since v0.2 the effective-input overrides make MTP compression safe;
+        # the gate is open unless the kill switch is set.
         assert proxy._spec_gate_active() is False
         proxy.execute_model(FakeSchedulerOutput(new=["r1"], cached=[]))
         proxy.execute_model(FakeSchedulerOutput(cached=[("r1", 2048)], new=[]))
         assert len(proxy._pending_events) == 1
         assert len(tables[0].row(0)) < 129
 
-    def test_squeeze_skips_by_default(self, caplog):
-        runner, tables = _squeeze_runner(3)
-        cfg = SqueezeConfig.from_env()
-        proxy = SqueezeModelRunnerProxy(runner, cfg)
+    def test_kvpress_kill_switch_disables(self, monkeypatch, caplog):
+        monkeypatch.setenv("KVPRESS_ASCEND_DISABLE_SPEC", "1")
+        runner, tables = _kvpress_runner(3)
+        cfg = KVPressAscendConfig.from_env()
+        proxy = KVPressModelRunner(runner, cfg)
         assert proxy._spec_gate_active() is True
-        proxy.execute_model(SFakeSchedulerOutput(new=["r1"], cached=[]))
-        proxy.execute_model(SFakeSchedulerOutput(cached=[("r1", 2048)], new=[]))
+        proxy.execute_model(FakeSchedulerOutput(new=["r1"], cached=[]))
+        proxy.execute_model(FakeSchedulerOutput(cached=[("r1", 2048)], new=[]))
         assert proxy._pending_events == []
         assert len(tables[0].row(0)) == 129  # untouched
-        assert any("SQZ_ASCEND_ALLOW_SPEC" in r.message for r in caplog.records)
+        assert any("KVPRESS_ASCEND_DISABLE_SPEC" in r.message for r in caplog.records)
 
-    def test_squeeze_opt_in_drops(self, monkeypatch):
-        monkeypatch.setenv("SQZ_ASCEND_ALLOW_SPEC", "1")
+    def test_squeeze_enabled_by_default_under_spec(self):
         runner, tables = _squeeze_runner(3)
         cfg = SqueezeConfig.from_env()
         proxy = SqueezeModelRunnerProxy(runner, cfg)
@@ -110,16 +100,29 @@ class TestSpecDecodeGate:
         assert len(proxy._pending_events) >= 1
         assert len(tables[0].row(0)) < 129
 
-    def test_gate_only_logs_once(self, caplog):
+    def test_squeeze_kill_switch_disables(self, monkeypatch, caplog):
+        monkeypatch.setenv("SQZ_ASCEND_DISABLE_SPEC", "1")
+        runner, tables = _squeeze_runner(3)
+        cfg = SqueezeConfig.from_env()
+        proxy = SqueezeModelRunnerProxy(runner, cfg)
+        assert proxy._spec_gate_active() is True
+        proxy.execute_model(SFakeSchedulerOutput(new=["r1"], cached=[]))
+        proxy.execute_model(SFakeSchedulerOutput(cached=[("r1", 2048)], new=[]))
+        assert proxy._pending_events == []
+        assert len(tables[0].row(0)) == 129  # untouched
+        assert any("SQZ_ASCEND_DISABLE_SPEC" in r.message for r in caplog.records)
+
+    def test_gate_only_logs_once(self, monkeypatch, caplog):
+        monkeypatch.setenv("KVPRESS_ASCEND_DISABLE_SPEC", "1")
         runner, _ = _kvpress_runner(3)
         cfg = KVPressAscendConfig.from_env()
         proxy = KVPressModelRunner(runner, cfg)
         proxy._spec_gate_active()
         proxy._spec_gate_active()
         proxy._spec_gate_active()
-        warnings = [r for r in caplog.records if "KVPRESS_ASCEND_ALLOW_SPEC" in r.message]
+        warnings = [r for r in caplog.records if "KVPRESS_ASCEND_DISABLE_SPEC" in r.message]
         assert len(warnings) == 1
 
     def test_config_exposes_gate(self):
-        assert KVPressAscendConfig.from_env().allow_spec is False
-        assert SqueezeConfig.from_env().allow_spec is False
+        assert KVPressAscendConfig.from_env().allow_spec is True
+        assert SqueezeConfig.from_env().allow_spec is True

@@ -18,6 +18,10 @@ except Exception:  # CPU simulation without vllm
 
 from kvpress_ascend.envs import KVPressAscendConfig
 from kvpress_ascend.logging_control import hook_log
+from kvpress_ascend.integration.input_override import (
+    install_input_override_patch,
+    uninstall_input_override_patch,
+)
 from kvpress_ascend.integration.scheduler_patch import (
     install_scheduler_patch,
     uninstall_scheduler_patch,
@@ -39,14 +43,16 @@ def install_kvpress_ascend() -> bool:
         return False
     ok_sched = install_scheduler_patch()
     ok_worker = install_worker_patch()
-    if not ok_sched and not ok_worker:
-        logger.warning("[kvpress-ascend] neither scheduler nor worker patches installed")
+    ok_input = install_input_override_patch()
+    if not ok_sched and not ok_worker and not ok_input:
+        logger.warning("[kvpress-ascend] neither scheduler, worker nor input patches installed")
         return False
     _INSTALLED = True
     hook_log(
-        "monkeypatch install complete scheduler=%s worker=%s | %s",
+        "monkeypatch install complete scheduler=%s worker=%s input_override=%s | %s",
         ok_sched,
         ok_worker,
+        ok_input,
         cfg.core_params(),
     )
     return True
@@ -56,4 +62,5 @@ def uninstall_kvpress_ascend() -> None:
     global _INSTALLED
     uninstall_scheduler_patch()
     uninstall_worker_patch()
+    uninstall_input_override_patch()
     _INSTALLED = False

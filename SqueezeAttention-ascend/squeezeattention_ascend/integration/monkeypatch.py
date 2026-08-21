@@ -34,14 +34,24 @@ def install_squeeze_ascend() -> bool:
         return False
     ok_sched = install_scheduler_patch()
     ok_worker = install_worker_patch()
-    if not ok_sched and not ok_worker:
-        logger.warning("[squeeze-ascend] neither scheduler nor worker patches installed")
+    ok_input = False
+    try:
+        from kvpress_ascend.integration.input_override import (  # noqa: PLC0415
+            install_input_override_patch,
+        )
+
+        ok_input = install_input_override_patch()
+    except Exception:
+        logger.warning("[squeeze-ascend] kvpress-ascend input-override patch unavailable")
+    if not ok_sched and not ok_worker and not ok_input:
+        logger.warning("[squeeze-ascend] neither scheduler, worker nor input patches installed")
         return False
     _INSTALLED = True
     hook_log(
-        "monkeypatch install complete scheduler=%s worker=%s | %s",
+        "monkeypatch install complete scheduler=%s worker=%s input_override=%s | %s",
         ok_sched,
         ok_worker,
+        ok_input,
         cfg.core_params(),
     )
     return True
@@ -51,4 +61,12 @@ def uninstall_squeeze_ascend() -> None:
     global _INSTALLED
     uninstall_scheduler_patch()
     uninstall_worker_patch()
+    try:
+        from kvpress_ascend.integration.input_override import (  # noqa: PLC0415
+            uninstall_input_override_patch,
+        )
+
+        uninstall_input_override_patch()
+    except Exception:
+        pass
     _INSTALLED = False

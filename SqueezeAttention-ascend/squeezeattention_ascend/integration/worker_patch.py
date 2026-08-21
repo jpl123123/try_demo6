@@ -35,6 +35,33 @@ from squeezeattention_ascend.envs import SqueezeConfig
 from squeezeattention_ascend.integration.layer_hooks import HiddenSimilarityScorer
 from squeezeattention_ascend.logging_control import core_log, hook_log
 
+# Effective-input override machinery is shared with kvpress-ascend (one
+# authoritative implementation; both packages are installed together).
+try:  # pragma: no cover - depends on environment
+    from kvpress_ascend.core.overrides import (
+        RequestOverride,
+        blocks_needed_for,
+        build_request_overrides,
+    )
+    from kvpress_ascend.integration.input_override import (
+        clear_active_overrides,
+        install_input_override_patch,
+        set_active_overrides,
+        uninstall_input_override_patch,
+    )
+except Exception:  # pragma: no cover - degraded mode
+    RequestOverride = None  # type: ignore[assignment]
+    blocks_needed_for = None  # type: ignore[assignment]
+    build_request_overrides = None  # type: ignore[assignment]
+    clear_active_overrides = None  # type: ignore[assignment]
+    install_input_override_patch = None  # type: ignore[assignment]
+    set_active_overrides = None  # type: ignore[assignment]
+    uninstall_input_override_patch = None  # type: ignore[assignment]
+    hook_log(
+        "kvpress-ascend not importable: effective-input overrides disabled "
+        "(install kvpress-ascend for MTP-safe drops)"
+    )
+
 _ORIG_INIT_DEVICE = {}
 _ORIG_EXECUTE_MODEL = {}
 
@@ -140,6 +167,12 @@ class SqueezeModelRunnerProxy:
         self.scorer: HiddenSimilarityScorer | None = None
         self._spec_decode_active = _detect_spec_decode(base_runner)
         self._spec_gate_logged = False
+        try:
+            self._num_spec_tokens = max(
+                0, int(getattr(base_runner, "num_spec_tokens", 0) or 0)
+            )
+        except Exception:
+            self._num_spec_tokens = 0
         self._install_scorer()
         setattr(base_runner, "_squeeze_ascend_proxy", self)
 
@@ -151,31 +184,29 @@ class SqueezeModelRunnerProxy:
     def _spec_gate_active(self) -> bool:
         """Whether drops must be skipped for this deployment.
 
-        With MTP/EAGLE the drafter cross-attends over the main KV cache and
-        reads the draft-group block tables; rewriting/freeing blocks at the
-        prefill boundary has been observed to break draft acceptance (0%
-        acceptance followed by an HCCL watchdog failure on vllm-ascend
-        0.23.0).  Skipping is the safe default; ``SQZ_ASCEND_ALLOW_SPEC=1``
-        opts in after an A/B run without drops.
+        Since v0.2 the effective-input override machinery (ported from
+        triattention, verified stable with Qwen3.5-MTP on vllm-ascend
+        v0.23.0) keeps positions/slot-mapping/seq_lens in the compacted
+        coordinate space and tail blocks covering in-flight draft slots are
+        always retained, so drops under MTP/EAGLE are enabled by default.
+        ``SQZ_ASCEND_DISABLE_SPEC=1`` is the emergency kill switch.
         """
         if not self._spec_decode_active:
             return False
-        if self.config.allow_spec:
+        if not self.config.disable_spec:
             if not self._spec_gate_logged:
                 self._spec_gate_logged = True
                 hook_log(
-                    "speculative decoding active and SQZ_ASCEND_ALLOW_SPEC=1: "
-                    "drops proceed (verify acceptance rate stays > 0)"
+                    "speculative decoding active: effective-input overrides + "
+                    "tail protection engaged (kill switch: "
+                    "SQZ_ASCEND_DISABLE_SPEC=1)"
                 )
             return False
         if not self._spec_gate_logged:
             self._spec_gate_logged = True
             logger.warning(
-                "[squeeze-ascend][WARN] speculative decoding detected (MTP/EAGLE): "
-                "KV drops DISABLED for safety (0%% draft acceptance + HCCL "
-                "watchdog failure observed with compressed KV). Set "
-                "SQZ_ASCEND_ALLOW_SPEC=1 to force-enable; see README for the "
-                "A/B procedure."
+                "[squeeze-ascend][WARN] SQZ_ASCEND_DISABLE_SPEC=1: "
+                "KV drops DISABLED for speculative-decoding requests."
             )
         return True
 
@@ -425,6 +456,19 @@ class SqueezeModelRunnerProxy:
             )
             if len(kept) >= len(block_ids):
                 continue
+            # Tail protection: always keep the blocks covering the current
+            # step's writes plus in-flight speculative draft slots.
+            if blocks_needed_for is not None:
+                tail_protect_tokens = self._num_spec_tokens + 2
+                tail_blocks = blocks_needed_for(tail_protect_tokens, block_size)
+                if tail_blocks > 0:
+                    tail_ids = set(block_ids[-tail_blocks:])
+                    merged = [b for b in block_ids if b in set(kept) or b in tail_ids]
+                    if len(merged) > len(block_ids):
+                        merged = merged[: len(block_ids)]
+                    kept = merged
+                if len(kept) >= len(block_ids):
+                    continue
             _rewrite_row(table, row_idx, kept)
             groups.append(
                 {
@@ -451,7 +495,9 @@ class SqueezeModelRunnerProxy:
             return None
         state.dropped = True
         state.drop_count += 1
+        state.compression_count = state.drop_count
         state.last_drop_step = self._step
+        state.nct_at_compress = max(0, int(nct))
         state.cache_len_after = cache_len_after
         return build_drop_event(
             req_id=req_id,
@@ -467,6 +513,94 @@ class SqueezeModelRunnerProxy:
             groups=groups,
             stats={"window": state.global_window, "drop_count": state.drop_count},
         )
+
+    # -- effective-length overrides (shared machinery via kvpress-ascend) ----
+
+    def _build_overrides(self, scheduler_output: Any) -> dict:
+        """Per-row effective-length overrides for dropped requests."""
+        if build_request_overrides is None:
+            return {}
+        input_batch = getattr(self._base_runner, "input_batch", None)
+        if input_batch is None:
+            return {}
+        req_id_to_index = getattr(input_batch, "req_id_to_index", None)
+        if not isinstance(req_id_to_index, dict):
+            return {}
+        return build_request_overrides(
+            state_store=self.state_store,
+            scheduler_output=scheduler_output,
+            req_id_to_index=req_id_to_index,
+        )
+
+    def _trim_stale_new_block_ids(self, scheduler_output: Any, overrides: dict) -> None:
+        """Cap the scheduler's stale ``new_block_ids`` for dropped requests."""
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is None:
+            return
+        req_ids = getattr(cached, "req_ids", None)
+        new_block_ids = getattr(cached, "new_block_ids", None)
+        if not isinstance(req_ids, list) or not isinstance(new_block_ids, list):
+            return
+        if len(req_ids) != len(new_block_ids):
+            return
+        input_batch = getattr(self._base_runner, "input_batch", None)
+        if input_batch is None:
+            return
+        block_table_obj = getattr(input_batch, "block_table", None)
+        if block_table_obj is None:
+            return
+        tables = _resolve_group_tables(block_table_obj)
+        req_id_to_index = getattr(input_batch, "req_id_to_index", None)
+        if not isinstance(req_id_to_index, dict):
+            return
+        scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
+        spec_pad = self._num_spec_tokens + 1
+        for i, req_id in enumerate(req_ids):
+            req_idx = req_id_to_index.get(req_id, -1)
+            override = overrides.get(req_idx)
+            if override is None:
+                continue
+            row_idx = req_id_to_index.get(req_id)
+            if not isinstance(row_idx, int):
+                continue
+            q_len = 1
+            if isinstance(scheduled, dict):
+                try:
+                    q_len = max(1, int(scheduled.get(req_id, 1) or 1))
+                except Exception:
+                    q_len = 1
+            new_ids = new_block_ids[i]
+            if new_ids is None:
+                continue
+            new_block_ids[i] = self._trim_group_new_ids(
+                new_ids, tables, row_idx, override.effective_base, q_len, spec_pad
+            )
+
+    def _trim_group_new_ids(self, new_ids, tables, row_idx, effective_base, q_len, spec_pad):
+        if blocks_needed_for is None:
+            return new_ids
+        if isinstance(new_ids, (list, tuple)) and new_ids and isinstance(new_ids[0], (list, tuple)):
+            out = []
+            for gid, group in enumerate(new_ids):
+                if gid < len(tables):
+                    limit = self._new_blocks_limit(tables[gid], row_idx, effective_base, q_len, spec_pad)
+                    out.append(list(group)[:limit] if limit is not None else list(group))
+                else:
+                    out.append(list(group))
+            return out
+        if tables:
+            limit = self._new_blocks_limit(tables[0], row_idx, effective_base, q_len, spec_pad)
+            if limit is not None:
+                return list(new_ids)[:limit]
+        return new_ids
+
+    def _new_blocks_limit(self, table, row_idx, effective_base, q_len, spec_pad):
+        block_size = _resolve_block_size(table, 0)
+        if block_size <= 0:
+            return None
+        current = _row_block_ids(table, row_idx)
+        required_blocks = blocks_needed_for(effective_base + q_len + spec_pad, block_size)
+        return max(0, required_blocks - len(current))
 
     def _num_layers(self) -> int:
         model = getattr(self._base_runner, "model", None)
@@ -496,10 +630,23 @@ class SqueezeModelRunnerProxy:
                 self.scorer.arm(req_order)
                 scorer_armed = True
 
-        output = self._base_runner.execute_model(
-            scheduler_output=scheduler_output,
-            intermediate_tensors=intermediate_tensors,
-        )
+        output = None
+        overrides = self._build_overrides(scheduler_output)
+        if overrides and set_active_overrides is not None:
+            self._trim_stale_new_block_ids(scheduler_output, overrides)
+            set_active_overrides(overrides)
+            try:
+                output = self._base_runner.execute_model(
+                    scheduler_output=scheduler_output,
+                    intermediate_tensors=intermediate_tensors,
+                )
+            finally:
+                clear_active_overrides()
+        else:
+            output = self._base_runner.execute_model(
+                scheduler_output=scheduler_output,
+                intermediate_tensors=intermediate_tensors,
+            )
 
         if scorer_armed:
             self.scorer.disarm()

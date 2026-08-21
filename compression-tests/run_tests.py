@@ -30,8 +30,51 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-for _pkg_root in (ROOT.parent / "kvpress-ascend", ROOT.parent / "SqueezeAttention-ascend"):
-    sys.path.insert(0, str(_pkg_root))
+
+
+def _pkg_candidate_dirs() -> list[Path]:
+    """Where the two adapter packages may live (resolution order):
+
+    1. already importable (pip-installed into site-packages) — preferred;
+    2. ``KV_ASCEND_PKG_ROOT`` — one directory containing both
+       ``kvpress-ascend/`` and ``SqueezeAttention-ascend/``;
+    3. ``KVPRESS_ASCEND_PKG_DIR`` / ``SQZ_ASCEND_PKG_DIR`` individually;
+    4. the current working directory (run the runner from the workspace);
+    5. the suite's parent (workspace sibling layout, e.g. try_6/).
+    """
+    candidates: list[Path] = []
+    for name in ("KV_ASCEND_PKG_ROOT", "KVPRESS_ASCEND_PKG_DIR", "SQZ_ASCEND_PKG_DIR"):
+        raw = os.environ.get(name)
+        if raw:
+            candidates.append(Path(raw))
+    candidates.append(Path.cwd())
+    candidates.append(ROOT.parent)
+    return candidates
+
+
+def _ensure_packages_importable() -> None:
+    for pkg, pkg_dir in (("kvpress_ascend", "kvpress-ascend"), ("squeezeattention_ascend", "SqueezeAttention-ascend")):
+        try:
+            __import__(pkg)
+        except ImportError:
+            for candidate in _pkg_candidate_dirs():
+                pkg_root = candidate / pkg_dir
+                if (pkg_root / pkg).is_dir() and str(pkg_root) not in sys.path:
+                    sys.path.insert(0, str(pkg_root))
+                try:
+                    __import__(pkg)
+                    break
+                except ImportError:
+                    continue
+            else:
+                raise ImportError(
+                    f"{pkg} is neither installed nor found; set KV_ASCEND_PKG_ROOT "
+                    f"to the directory containing kvpress-ascend/ and "
+                    f"SqueezeAttention-ascend/ (looked in: {_pkg_candidate_dirs()})"
+                )
+
+
+_ensure_packages_importable()
 
 # ---------------------------------------------------------------------------
 # minimal pytest shim (no pytest dependency)

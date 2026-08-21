@@ -83,27 +83,25 @@ python tests/test_squeezeattention_ascend.py
 | `SQZ_ASCEND_MIN_PROMPT_TOKENS` | `256` | skip short prompts |
 | `SQZ_ASCEND_KMEANS_CLUSTERS` | `3` | KMeans cluster count |
 | `SQZ_ASCEND_DROP_IN_GRAPH_MODE` | `1` | keep dropping when hooks unavailable |
-| `SQZ_ASCEND_ALLOW_SPEC` | off | **allow drops under MTP/EAGLE spec decode (see below)** |
+| `SQZ_ASCEND_DISABLE_SPEC` | off | **emergency kill switch: skip drops under MTP/EAGLE** |
 | `SQZ_ASCEND_LOG` / `SQZ_ASCEND_LOG_CORE` | off | per-inference core logs |
 
-## Speculative decoding (MTP/EAGLE) safety gate
+## Speculative decoding (MTP/EAGLE): enabled by default since v0.2
 
-**Default: KV drops are disabled when speculative decoding is active.**
-The drafter cross-attends over the main KV cache and reads the draft-group
-block tables; rewriting/freeing blocks at the prefill boundary has been
-observed to produce 0% draft acceptance followed by an HCCL watchdog failure
-(ERR02005) on vllm-ascend v0.23.0 (see `CRASH_ANALYSIS_20260821.md`). The
-worker logs one warning when the gate trips:
+Drops under MTP/EAGLE are **enabled** because the package now uses the
+effective-input override machinery shared with `kvpress-ascend` (ported from
+triattention, verified stable with Qwen3.5-MTP on vllm-ascend v0.23.0):
 
-```
-[squeeze-ascend][WARN] speculative decoding detected (MTP/EAGLE): KV drops
-DISABLED for safety ... Set SQZ_ASCEND_ALLOW_SPEC=1 to force-enable ...
-```
+1. **Effective-input overrides**: after each drop rewrites the request's
+   block-table rows, the patched `_prepare_inputs` rebases positions,
+   recomputes the slot mapping, and overwrites seq_lens into the compacted
+   coordinate space (see `kvpress-ascend/README.md` for the full mechanism);
+2. **Tail protection**: blocks covering the current step's writes plus
+   in-flight draft slots are always kept;
+3. **Stale `new_block_ids` trimming** under `--async-scheduling`.
 
-To force-enable after an A/B run (see the crash-analysis doc for the exact
-procedure): `export SQZ_ASCEND_ALLOW_SPEC=1`, prefer a conservative
-`SQZ_ASCEND_INI_SIZE`, and watch `Mean acceptance length` / `Per-position
-acceptance rate` in the SpecDecoding metrics.
+`kvpress-ascend>=0.2` is a hard dependency (the shared override machinery
+lives there). Emergency kill switch: `export SQZ_ASCEND_DISABLE_SPEC=1`.
 
 ## Layout
 

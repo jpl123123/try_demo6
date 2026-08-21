@@ -34,8 +34,17 @@ except Exception:  # CPU simulation without vllm
 
 from kvpress_ascend.core.events import attach_events, build_compression_event
 from kvpress_ascend.core.kv_readers import gather_dense_keys
+from kvpress_ascend.core.overrides import (
+    RequestOverride,
+    blocks_needed_for,
+    build_request_overrides,
+)
 from kvpress_ascend.core.state import RequestStateStore
 from kvpress_ascend.envs import KVPressAscendConfig
+from kvpress_ascend.integration.input_override import (
+    clear_active_overrides,
+    set_active_overrides,
+)
 from kvpress_ascend.logging_control import hook_log
 from kvpress_ascend.presses import build_press
 from kvpress_ascend.presses.base_press import PressInput
@@ -168,6 +177,12 @@ class KVPressModelRunner:
         self._installed = False
         self._spec_decode_active = _detect_spec_decode(base_runner)
         self._spec_gate_logged = False
+        try:
+            self._num_spec_tokens = max(
+                0, int(getattr(base_runner, "num_spec_tokens", 0) or 0)
+            )
+        except Exception:
+            self._num_spec_tokens = 0
         setattr(base_runner, "_kvpress_ascend_proxy", self)
 
     def __getattr__(self, name: str) -> Any:
@@ -178,33 +193,147 @@ class KVPressModelRunner:
     def _spec_gate_active(self) -> bool:
         """Whether compression must be skipped for this deployment.
 
-        With MTP/EAGLE the drafter cross-attends over the main KV cache and
-        reads the draft-group block tables; rewriting/freeing blocks at the
-        prefill boundary has been observed to break draft acceptance (0%
-        acceptance followed by an HCCL watchdog failure on vllm-ascend
-        0.23.0).  Skipping is the safe default; ``KVPRESS_ASCEND_ALLOW_SPEC=1``
-        opts in after an A/B run without compression.
+        Since v0.2 the effective-input override machinery (ported from
+        triattention, verified stable with Qwen3.5-MTP on vllm-ascend
+        v0.23.0) keeps positions/slot-mapping/seq_lens in the compacted
+        coordinate space and tail blocks covering in-flight draft slots are
+        always retained, so compression under MTP/EAGLE is enabled by
+        default.  ``KVPRESS_ASCEND_DISABLE_SPEC=1`` is the emergency kill
+        switch.
         """
         if not self._spec_decode_active:
             return False
-        if self.config.allow_spec:
+        if not self.config.disable_spec:
             if not self._spec_gate_logged:
                 self._spec_gate_logged = True
                 hook_log(
-                    "speculative decoding active and KVPRESS_ASCEND_ALLOW_SPEC=1: "
-                    "compression proceeds (verify acceptance rate stays > 0)"
+                    "speculative decoding active: effective-input overrides + "
+                    "tail protection engaged (kill switch: "
+                    "KVPRESS_ASCEND_DISABLE_SPEC=1)"
                 )
             return False
         if not self._spec_gate_logged:
             self._spec_gate_logged = True
             logger.warning(
-                "[kvpress-ascend][WARN] speculative decoding detected (MTP/EAGLE): "
-                "compression DISABLED for safety (0%% draft acceptance + HCCL "
-                "watchdog failure observed with compressed KV). Set "
-                "KVPRESS_ASCEND_ALLOW_SPEC=1 to force-enable; see README for the "
-                "A/B procedure."
+                "[kvpress-ascend][WARN] KVPRESS_ASCEND_DISABLE_SPEC=1: "
+                "compression DISABLED for speculative-decoding requests."
             )
         return True
+
+    # -- effective-length overrides -------------------------------------------
+
+    def _build_overrides(self, scheduler_output: Any) -> dict[int, RequestOverride]:
+        """Per-row effective-length overrides for compressed requests."""
+        input_batch = getattr(self._base_runner, "input_batch", None)
+        if input_batch is None:
+            return {}
+        req_id_to_index = getattr(input_batch, "req_id_to_index", None)
+        if not isinstance(req_id_to_index, dict):
+            return {}
+        return build_request_overrides(
+            state_store=self.state_store,
+            scheduler_output=scheduler_output,
+            req_id_to_index=req_id_to_index,
+        )
+
+    def _trim_stale_new_block_ids(self, scheduler_output: Any, overrides: dict[int, RequestOverride]) -> None:
+        """Cap the scheduler's stale ``new_block_ids`` for compressed requests.
+
+        With async scheduling the scheduler allocates this step's blocks from
+        its PRE-compression view (longer rows).  After the worker rewrote the
+        rows, appending all of them would grow the row past the kept budget.
+        We keep only the blocks needed to cover
+        ``effective_before + scheduled + spec_pad`` tokens, per group.
+        """
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is None:
+            return
+        req_ids = getattr(cached, "req_ids", None)
+        new_block_ids = getattr(cached, "new_block_ids", None)
+        if not isinstance(req_ids, list) or not isinstance(new_block_ids, list):
+            return
+        if len(req_ids) != len(new_block_ids):
+            return
+        input_batch = getattr(self._base_runner, "input_batch", None)
+        if input_batch is None:
+            return
+        block_table_obj = getattr(input_batch, "block_table", None)
+        if block_table_obj is None:
+            return
+        tables = _resolve_group_tables(block_table_obj)
+        req_id_to_index = getattr(input_batch, "req_id_to_index", None)
+        if not isinstance(req_id_to_index, dict):
+            return
+        cached_items = getattr(cached, "req_ids", None)
+        scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
+        spec_pad = self._num_spec_tokens + 1
+
+        for i, req_id in enumerate(req_ids):
+            override = overrides.get(req_id_to_index.get(req_id, -1))
+            if override is None:
+                continue
+            row_idx = req_id_to_index.get(req_id)
+            if not isinstance(row_idx, int):
+                continue
+            q_len = 1
+            if isinstance(scheduled, dict):
+                try:
+                    q_len = max(1, int(scheduled.get(req_id, 1) or 1))
+                except Exception:
+                    q_len = 1
+            new_ids = new_block_ids[i]
+            if new_ids is None:
+                continue
+            trimmed = self._trim_group_new_ids(
+                new_ids=new_ids,
+                tables=tables,
+                row_idx=row_idx,
+                effective_base=override.effective_base,
+                q_len=q_len,
+                spec_pad=spec_pad,
+            )
+            new_block_ids[i] = trimmed
+
+    @staticmethod
+    def _trim_group_new_ids(
+        *,
+        new_ids,
+        tables: list[Any],
+        row_idx: int,
+        effective_base: int,
+        q_len: int,
+        spec_pad: int,
+    ):
+        """Trim one request's new_block_ids (flat or per-group) to capacity."""
+        if isinstance(new_ids, (list, tuple)) and new_ids and isinstance(new_ids[0], (list, tuple)):
+            # Per-group payload.
+            groups = list(new_ids)
+            out: list[Any] = []
+            for gid, group in enumerate(groups):
+                if gid < len(tables):
+                    limit = KVPressModelRunner._new_blocks_limit(
+                        tables[gid], row_idx, effective_base, q_len, spec_pad
+                    )
+                    out.append(list(group)[:limit] if limit is not None else list(group))
+                else:
+                    out.append(list(group))
+            return out
+        if tables:
+            limit = KVPressModelRunner._new_blocks_limit(
+                tables[0], row_idx, effective_base, q_len, spec_pad
+            )
+            if limit is not None:
+                return list(new_ids)[:limit]
+        return new_ids
+
+    @staticmethod
+    def _new_blocks_limit(table: Any, row_idx: int, effective_base: int, q_len: int, spec_pad: int) -> int | None:
+        block_size = _resolve_block_size(table, 0)
+        if block_size <= 0:
+            return None
+        current = _row_block_ids(table, row_idx)
+        required_blocks = blocks_needed_for(effective_base + q_len + spec_pad, block_size)
+        return max(0, required_blocks - len(current))
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -365,6 +494,19 @@ class KVPressModelRunner:
                 if len(kept) > len(block_ids):
                     logger.warning("[kvpress-ascend] press returned more blocks than before; truncated")
                     kept = kept[: len(block_ids)]
+                # Tail protection: always keep the blocks covering the current
+                # step's writes plus in-flight speculative draft slots
+                # (effective positions base..base+q_len+num_spec must land in
+                # a kept block, or the slot mapping would write into the
+                # zeroed row tail).
+                tail_protect_tokens = self._num_spec_tokens + 2
+                tail_blocks = blocks_needed_for(tail_protect_tokens, block_size)
+                if tail_blocks > 0:
+                    tail_ids = set(block_ids[-tail_blocks:])
+                    merged = [b for b in block_ids if b in set(kept) or b in tail_ids]
+                    if len(merged) > len(block_ids):
+                        merged = merged[: len(block_ids)]
+                    kept = merged
                 if len(kept) < len(block_ids):
                     _rewrite_row(table, row_idx, kept)
                     groups.append(
@@ -475,10 +617,25 @@ class KVPressModelRunner:
                 self._pending_events.extend(events)
             except Exception as exc:  # pragma: no cover - safety guard
                 logger.warning("[kvpress-ascend] compression step failed: %s", exc)
-        output = self._base_runner.execute_model(
-            scheduler_output=scheduler_output,
-            intermediate_tensors=intermediate_tensors,
-        )
+        # Effective-length overrides: keep positions/slot-mapping/seq_lens in
+        # the compacted coordinate space for every compressed request in this
+        # step (the MTP-safe mechanism ported from triattention).
+        overrides = self._build_overrides(scheduler_output)
+        if overrides:
+            self._trim_stale_new_block_ids(scheduler_output, overrides)
+            set_active_overrides(overrides)
+            try:
+                output = self._base_runner.execute_model(
+                    scheduler_output=scheduler_output,
+                    intermediate_tensors=intermediate_tensors,
+                )
+            finally:
+                clear_active_overrides()
+        else:
+            output = self._base_runner.execute_model(
+                scheduler_output=scheduler_output,
+                intermediate_tensors=intermediate_tensors,
+            )
         if self._pending_events:
             output, attached = attach_events(output, self._pending_events)
             if attached:

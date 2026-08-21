@@ -68,44 +68,55 @@ this single log; the chain "draft KV truncated → drafter misbehaves → NPU
 stall on rank 3 → HCCL watchdog timeout" is consistent with the evidence,
 but an environment fault (NPU hardware/驱动) cannot be excluded.
 
-## Remediation shipped in this update
+## Remediation shipped (v0.2, 2026-08-21 second update)
 
-1. **Speculative-decoding safety gate (default ON).** Both packages detect
-   an active MTP/EAGLE deployment (`num_spec_tokens` /
-   `speculative_config.num_speculative_tokens` > 0) and **skip all
-   compression/drops**, logging one clear warning:
+**Follow-up from the triattention reference**: triattention is verified
+stable with Qwen3.5-MTP on this exact vllm-ascend v0.23.0 stack.  Its
+MTP-safe machinery has now been **ported into both packages**, replacing the
+disable-gate with a correct implementation:
 
-   ```
-   [kvpress-ascend][WARN] speculative decoding detected (MTP/EAGLE): compression
-   DISABLED for safety ... Set KVPRESS_ASCEND_ALLOW_SPEC=1 to force-enable ...
-   ```
+1. **Effective-input overrides** (`kvpress_ascend/core/overrides.py` +
+   `kvpress_ascend/integration/input_override.py`): after the worker rewrites
+   a request's block-table rows, the patched `_prepare_inputs` rebases the
+   request's positions to `effective_base + arange(q_len)`
+   (`effective_base = cache_len_after + (scheduler_nct - nct_at_compress)`),
+   recomputes the **slot mapping** from those positions (v0.23 Triton
+   `compute_slot_mapping(num_reqs, query_start_loc, positions)` path plus the
+   legacy path), and overwrites the per-request **seq_lens** (clamped to the
+   worker block-table capacity, synced into `runner.seq_lens` /
+   `optimistic_seq_lens_cpu`).  This is the root-cause fix: without it the
+   new token's KV write maps past the rewritten row (zeroed tail → block 0)
+   and the MTP drafter reads garbage → 0% acceptance.
+2. **Tail protection**: blocks covering the current step's writes plus
+   in-flight draft slots (`num_spec_tokens + 2` tokens) are always kept.
+3. **Stale `new_block_ids` trimming** under `--async-scheduling`: the worker
+   caps the step's `new_block_ids` per group to the compacted capacity
+   (ported from triattention's `_patch_scheduler_output_for_compressed_reqs`).
 
-   Opt-in switches: `KVPRESS_ASCEND_ALLOW_SPEC=1`, `SQZ_ASCEND_ALLOW_SPEC=1`.
-
-2. **A/B verification procedure** (below) to determine whether the crash
-   reproduces without the patches.
+**Default posture is now enabled under MTP/EAGLE**; the emergency kill
+switch is `KVPRESS_ASCEND_DISABLE_SPEC=1` / `SQZ_ASCEND_DISABLE_SPEC=1`.
 
 ## A/B procedure on the NPU machine
 
-Run the SAME request/script four ways and compare both the crash and the
-`SpecDecoding metrics` line:
+Run the SAME request/script and compare the crash and the `SpecDecoding
+metrics` line:
 
 | Run | Environment | Expected |
 |---|---|---|
 | A | `kvpress=0 squeeze=0` (patches loaded but disabled) | baseline; check draft acceptance > 0 |
-| B | `kvpress=1 KVPRESS_ASCEND_ALLOW_SPEC=1 KVPRESS_ASCEND_RATIO=0.3 KVPRESS_ASCEND_PRESS=StreamingLLM` (squeeze off) | is acceptance still 0? does it crash? |
-| C | `squeeze=1 SQZ_ASCEND_ALLOW_SPEC=1 SQZ_ASCEND_INI_SIZE=0.3` (kvpress off) | same checks |
-| D | `kvpress=1 squeeze=1` WITHOUT the allow flags | both tools must skip with the WARN line; this is the safe production posture until A/B passes |
+| B | `kvpress=1 KVPRESS_ASCEND_RATIO=0.3 KVPRESS_ASCEND_PRESS=StreamingLLM` (squeeze off) | with v0.2 overrides: acceptance must stay > 0; no crash |
+| C | `squeeze=1 SQZ_ASCEND_INI_SIZE=0.3` (kvpress off) | same checks |
+| D | `kvpress=1 squeeze=1 KVPRESS_ASCEND_DISABLE_SPEC=1` | both tools skip under spec decode (WARN line) — baseline equivalence |
 
 Interpretation:
 
 - If **A also shows 0% acceptance and/or crashes** → the fault predates the
   patches (environment / MTP-weights / rope-override issue); file it
   separately.
-- If **A is healthy and B/C reproduce 0% acceptance / crash** → the
-  compression-vs-drafter interaction is confirmed; keep the gate on, and only
-  re-enable with a small StreamingLLM-style ratio while watching the
-  acceptance metric.
+- If **A is healthy but B/C still show 0% acceptance / crash** → the
+  override port has a gap on the real stack; keep the kill switch on and
+  report the `[kvpress-ascend][HOOK]` / `[kvpress-ascend][WARN]` lines plus
+  the `TRIATTN`-style validation errors (capacity mismatches fail loud).
 
 Additional checks while B/C run:
 
@@ -116,13 +127,10 @@ Additional checks while B/C run:
 - on crash, collect `dmesg`/`npu-smi info` for rank 3 (device hang vs
   communication timeout).
 
-## Known limitation (not yet implemented)
+## Coverage
 
-The triattention-style trim of stale `new_block_ids` for compressed requests
-under async scheduling is not ported. With the spec gate on, compression is
-skipped in the deployment that hit this crash; for non-spec deployments the
-simple reclaim path is exercised by the 86-test compression suite. If a
-non-spec deployment shows block-count drift under `--async-scheduling`,
-port `_patch_scheduler_output_for_compressed_reqs` from
-`tri_3_5-fix-partial-rope-qwen35-v0.23.0/triattention/vllm/runtime/integration_monkeypatch.py`
-(next step).
+The compression suite now exercises the ported machinery on the CPU:
+effective-base math, position rebasing, slot-mapping recomputation (fake
+v0.23 block table), seq_len override + clamping, consumed-marker failure
+mode, tail protection under MTP, stale `new_block_ids` trimming, and the
+kill switch — **105 tests** (`cd compression-tests && python -m pytest`).
